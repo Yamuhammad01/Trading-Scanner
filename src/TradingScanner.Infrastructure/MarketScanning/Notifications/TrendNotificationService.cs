@@ -1,9 +1,9 @@
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using TradingScanner.Domain.MarketScanning.Configuration;
 using TradingScanner.Domain.MarketScanning.Events;
 using TradingScanner.Domain.Notifications;
 using TradingScanner.Domain.TrendDetection.RollingSlope.Models;
-using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 
 namespace TradingScanner.Infrastructure.MarketScanning.Notifications;
 
@@ -30,44 +30,52 @@ public sealed class TrendNotificationService
         TrendUpdatedEvent evt,
         CancellationToken cancellationToken = default)
     {
-        if (!_options.Enabled || _telegram is null || _deduplication is null)
+        ArgumentNullException.ThrowIfNull(evt);
+
+        if (!_options.Enabled)
         {
+            return;
+        }
+
+        if (_telegram is null || _deduplication is null)
+        {
+            _logger.LogWarning(
+                "Telegram notifications are enabled in configuration, but BotToken/ChatId credentials are not configured. Skipping notification for {Symbol}.",
+                evt.CanonicalSymbol);
             return;
         }
 
         var eventType = ClassifyEvent(evt);
-        if (eventType is null)
+        if (eventType is null || !ShouldNotify(eventType))
         {
             return;
         }
 
-        if (!ShouldNotify(eventType))
-        {
-            return;
-        }
+        var timestampKey = eventType == "Invalidated"
+            ? evt.TrendResult.LastProcessedCandleTime.ToUniversalTime().ToString("O")
+            : (evt.TrendResult.EstablishedAt ?? evt.TrendResult.LastProcessedCandleTime)
+                .ToUniversalTime().ToString("O");
 
-        // Build deduplication key.
-        var established = evt.TrendResult.EstablishedAt?.ToUniversalTime().ToString("O") ?? "unknown";
-        var eventKey = $"{evt.Provider}|{evt.CanonicalSymbol}|{evt.Timeframe}|{eventType}|{established}";
+        var eventKey = $"{evt.Provider}|{evt.CanonicalSymbol}|{evt.Timeframe}|{eventType}|{evt.Direction}|{timestampKey}";
 
         var alreadySent = await _deduplication.HasBeenSentAsync(eventKey, cancellationToken);
         if (alreadySent)
         {
             _logger.LogDebug(
-                "Duplicate notification skipped: {Symbol} {EventType}",
-                evt.CanonicalSymbol, eventType);
+                "Duplicate notification skipped: {Symbol} {Direction} {EventType}",
+                evt.CanonicalSymbol, evt.Direction, eventType);
             return;
         }
 
         try
         {
             var message = BuildNotificationMessage(evt, eventType);
-            await _telegram.SendTrendAlertAsync(evt.TrendResult, cancellationToken);
+            await _telegram.SendMessageAsync(message, cancellationToken);
             await _deduplication.MarkAsSentAsync(eventKey, cancellationToken);
 
             _logger.LogInformation(
-                "Trend notification sent: {Symbol} {Timeframe} {EventType}",
-                evt.CanonicalSymbol, evt.Timeframe, eventType);
+                "Telegram trend notification sent: {Symbol} {Timeframe} {Direction}/{Condition} ({EventType})",
+                evt.CanonicalSymbol, evt.Timeframe, evt.Direction, evt.Condition, eventType);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -88,29 +96,29 @@ public sealed class TrendNotificationService
             return "Invalidated";
         }
 
-        // Acceleration.
+        // Ignore Neutral/NoValidTrend states.
+        if (evt.Direction is not (TrendDirection.Bullish or TrendDirection.Bearish))
+        {
+            return null;
+        }
+
+        // Acceleration transition.
         if (evt.Condition == TrendCondition.Accelerating &&
             evt.PreviousCondition != TrendCondition.Accelerating)
         {
             return "Acceleration";
         }
 
-        // Mature.
+        // Maturity transition.
         if (evt.Condition == TrendCondition.Mature &&
             evt.PreviousCondition != TrendCondition.Mature)
         {
             return "Mature";
         }
 
-        // New trend established (transition from Neutral/NoValidTrend to directional Established or higher).
-        if (evt.PreviousDirection == TrendDirection.Neutral &&
-            evt.Direction != TrendDirection.Neutral &&
-            evt.Condition >= TrendCondition.Established)
-        {
-            return "TrendEstablished";
-        }
-
-        return null;
+        // Notify for any Bullish or Bearish symbol (Developing, Established, or initial detection),
+        // deduplicated per direction + establishment timestamp.
+        return "TrendEstablished";
     }
 
     private bool ShouldNotify(string eventType) => eventType switch
@@ -132,8 +140,27 @@ public sealed class TrendNotificationService
             _ => "⚪"
         };
 
+        var upperSlope = trend.UpperNormalizedSlope.HasValue
+            ? $"{trend.UpperNormalizedSlope.Value:N4} ATR/candle"
+            : "—";
+        var lowerSlope = trend.LowerNormalizedSlope.HasValue
+            ? $"{trend.LowerNormalizedSlope.Value:N4} ATR/candle"
+            : "—";
+        var upperBoundary = trend.UpperBoundaryPrice.HasValue
+            ? $"{trend.UpperBoundaryPrice.Value:N4}"
+            : "—";
+        var lowerBoundary = trend.LowerBoundaryPrice.HasValue
+            ? $"{trend.LowerBoundaryPrice.Value:N4}"
+            : "—";
+        var atr = trend.Atr.HasValue
+            ? $"{trend.Atr.Value:N4}"
+            : "—";
+        var established = trend.EstablishedAt.HasValue
+            ? $"{trend.EstablishedAt.Value:yyyy-MM-dd HH:mm} UTC"
+            : "—";
+
         return $"""
-        {emoji} GATE.IO TREND UPDATE
+        {emoji} {evt.Provider.ToUpperInvariant()} TREND UPDATE
 
         Event: {eventType.ToUpperInvariant()}
         Symbol: {evt.CanonicalSymbol}
@@ -141,13 +168,14 @@ public sealed class TrendNotificationService
         Direction: {evt.Direction}
         Condition: {evt.Condition}
 
-        Upper Norm Slope: {trend.UpperNormalizedSlope:N4} ATR/candle
-        Lower Norm Slope: {trend.LowerNormalizedSlope:N4} ATR/candle
-        Upper Boundary: {trend.UpperBoundaryPrice:N2}
-        Lower Boundary: {trend.LowerBoundaryPrice:N2}
-        ATR(14): {trend.Atr:N2}
+        Upper Norm Slope: {upperSlope}
+        Lower Norm Slope: {lowerSlope}
+        Upper Boundary: {upperBoundary}
+        Lower Boundary: {lowerBoundary}
+        ATR(14): {atr}
         Retests: {trend.BoundaryRetestCount}
-        Trend Established: {trend.EstablishedAt:yyyy-MM-dd HH:mm} UTC
+        Trend Established: {established}
+        Last Closed Candle: {trend.LastProcessedCandleTime:yyyy-MM-dd HH:mm} UTC
 
         This is a trend-monitoring update, not a trade-entry signal.
         """;

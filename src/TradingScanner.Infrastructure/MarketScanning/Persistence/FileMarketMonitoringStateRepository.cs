@@ -122,9 +122,31 @@ public sealed class FileMarketMonitoringStateRepository : IMarketMonitoringState
             .ToList();
 
         var json = JsonSerializer.Serialize(ordered, JsonOptions);
-        var tempPath = _filePath + ".tmp";
+        var tempPath = $"{_filePath}.{Guid.NewGuid():N}.tmp";
 
-        await File.WriteAllTextAsync(tempPath, json, cancellationToken);
-        File.Move(tempPath, _filePath, overwrite: true);
+        try
+        {
+            await File.WriteAllTextAsync(tempPath, json, cancellationToken);
+
+            for (var attempt = 0; attempt < 5; attempt++)
+            {
+                try
+                {
+                    File.Move(tempPath, _filePath, overwrite: true);
+                    return;
+                }
+                catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt < 4)
+                {
+                    await Task.Delay(25 * (attempt + 1), cancellationToken);
+                }
+            }
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                try { File.Delete(tempPath); } catch { /* best-effort cleanup */ }
+            }
+        }
     }
 }

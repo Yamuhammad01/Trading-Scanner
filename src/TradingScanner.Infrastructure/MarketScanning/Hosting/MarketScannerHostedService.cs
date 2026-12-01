@@ -5,6 +5,9 @@ using TradingScanner.Domain.MarketScanning.Abstractions;
 using TradingScanner.Domain.MarketScanning.Configuration;
 using TradingScanner.Domain.MarketScanning.Events;
 using TradingScanner.Domain.MarketScanning.Models;
+using TradingScanner.Domain.TrendDetection.Abstractions;
+using TradingScanner.Domain.TrendDetection.Configuration;
+using TradingScanner.Domain.TrendDetection.RollingSlope.Models;
 using TradingScanner.Infrastructure.MarketScanning.Initialization;
 using TradingScanner.Infrastructure.MarketScanning.Notifications;
 using TradingScanner.Infrastructure.MarketScanning.Processing;
@@ -24,6 +27,9 @@ public sealed class MarketScannerHostedService : BackgroundService
     private readonly MarketUniverseOptions _universeOptions;
     private readonly MarketMonitoringOptions _monitoringOptions;
     private readonly MarketInitializationOptions _initOptions;
+    private readonly IMarketMonitoringStateRepository? _monitoringStateRepository;
+    private readonly ITrendStateRepository? _trendStateRepository;
+    private readonly RollingSlopeOptions? _rollingSlopeOptions;
     private readonly ILogger<MarketScannerHostedService> _logger;
 
     public MarketScannerHostedService(
@@ -37,7 +43,10 @@ public sealed class MarketScannerHostedService : BackgroundService
         MarketMonitoringOptions monitoringOptions,
         MarketInitializationOptions initOptions,
         ILogger<MarketScannerHostedService> logger,
-        IMarketDataStream? dataStream = null)
+        IMarketDataStream? dataStream = null,
+        IMarketMonitoringStateRepository? monitoringStateRepository = null,
+        ITrendStateRepository? trendStateRepository = null,
+        RollingSlopeOptions? rollingSlopeOptions = null)
     {
         _universeManager = universeManager;
         _initializationService = initializationService;
@@ -50,6 +59,9 @@ public sealed class MarketScannerHostedService : BackgroundService
         _initOptions = initOptions;
         _logger = logger;
         _dataStream = dataStream;
+        _monitoringStateRepository = monitoringStateRepository;
+        _trendStateRepository = trendStateRepository;
+        _rollingSlopeOptions = rollingSlopeOptions;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -87,6 +99,10 @@ public sealed class MarketScannerHostedService : BackgroundService
             _logger.LogInformation(
                 "Market initialization complete: {Succeeded} succeeded, {Failed} failed.",
                 succeeded, failed);
+
+            // Dispatch Telegram notifications for all currently Bullish/Bearish initialized markets in the background
+            // so rate-limit pacing / backoff never delays startup monitoring.
+            _ = Task.Run(() => DispatchInitialTrendNotificationsAsync(initResults, stoppingToken), stoppingToken);
         }
 
         // 4. Start the processing coordinator.
@@ -189,7 +205,8 @@ public sealed class MarketScannerHostedService : BackgroundService
                         .Where(m => m.IsActive)
                         .ToList();
 
-                    await _initializationService.InitializeMarketsAsync(newEntries, cancellationToken);
+                    var newInitResults = await _initializationService.InitializeMarketsAsync(newEntries, cancellationToken);
+                    _ = Task.Run(() => DispatchInitialTrendNotificationsAsync(newInitResults, cancellationToken), cancellationToken);
 
                     // Subscribe new markets to WebSocket.
                     if (_dataStream is not null && _dataStream.IsConnected)
@@ -289,6 +306,93 @@ public sealed class MarketScannerHostedService : BackgroundService
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Failed to process trend notification for {Symbol}.", evt.CanonicalSymbol);
+            }
+        }
+    }
+
+    private async Task DispatchInitialTrendNotificationsAsync(
+        IReadOnlyList<MarketInitializationResult> initResults,
+        CancellationToken cancellationToken)
+    {
+        if (_monitoringStateRepository is null)
+        {
+            return;
+        }
+
+        var tfName = Timeframe.Parse(_initOptions.Timeframe).Name.ToUpperInvariant();
+        var configId = _rollingSlopeOptions?.ConfigurationId ?? "rolling_slope_trend_detector";
+
+        foreach (var init in initResults.Where(r => r.Succeeded))
+        {
+            if (cancellationToken.IsCancellationRequested)
+                break;
+
+            try
+            {
+                var state = await _monitoringStateRepository.GetAsync(
+                    init.Provider, init.CanonicalSymbol, tfName, cancellationToken);
+
+                if (state is null ||
+                    state.TrendDirection is not (TrendDirection.Bullish or TrendDirection.Bearish))
+                {
+                    continue;
+                }
+
+                var trendState = _trendStateRepository is not null
+                    ? await _trendStateRepository.GetAsync(
+                        init.Provider, init.CanonicalSymbol, tfName, configId, cancellationToken)
+                    : null;
+
+                var lastCandleTime = state.LastProcessedCandleTime
+                    ?? trendState?.LastProcessedCandleTime
+                    ?? init.LatestClosedCandleTime
+                    ?? DateTimeOffset.UtcNow;
+
+                var establishedAt = state.TrendEstablishedAt ?? trendState?.EstablishedAt;
+
+                var trendResult = new TrendResult
+                {
+                    Provider = state.Provider,
+                    Symbol = state.CanonicalSymbol,
+                    Timeframe = tfName,
+                    Direction = state.TrendDirection,
+                    Condition = state.TrendCondition,
+                    UpperSlope = trendState?.LastUpperSlope,
+                    LowerSlope = trendState?.LastLowerSlope,
+                    UpperNormalizedSlope = trendState?.LastUpperNormalizedSlope,
+                    LowerNormalizedSlope = trendState?.LastLowerNormalizedSlope,
+                    UpperBoundaryPrice = trendState?.LastUpperBoundaryPrice,
+                    LowerBoundaryPrice = trendState?.LastLowerBoundaryPrice,
+                    Atr = trendState?.LastAtr,
+                    EstablishedAt = establishedAt,
+                    BoundaryRetestCount = trendState?.BoundaryRetestCount ?? state.ConfirmedRetestCount,
+                    TrendAge = establishedAt.HasValue ? lastCandleTime - establishedAt.Value : null,
+                    EvaluatedAt = state.LastEvaluationTime ?? DateTimeOffset.UtcNow,
+                    LastProcessedCandleTime = lastCandleTime
+                };
+
+                var evt = new TrendUpdatedEvent(
+                    Provider: state.Provider,
+                    CanonicalSymbol: state.CanonicalSymbol,
+                    Timeframe: tfName,
+                    Direction: state.TrendDirection,
+                    Condition: state.TrendCondition,
+                    PreviousDirection: TrendDirection.Neutral,
+                    PreviousCondition: TrendCondition.NoValidTrend,
+                    TrendResult: trendResult,
+                    Timestamp: trendResult.EvaluatedAt);
+
+                await _notificationService.ProcessTrendUpdateAsync(evt, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "Failed to dispatch initial Telegram trend notification for {Symbol}.",
+                    init.CanonicalSymbol);
             }
         }
     }

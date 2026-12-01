@@ -52,6 +52,7 @@ if (!string.IsNullOrWhiteSpace(botToken) && !string.IsNullOrWhiteSpace(chatId))
     };
     builder.Services.AddSingleton(telegramOptions);
     builder.Services.AddHttpClient<TradingScanner.Infrastructure.MarketScanning.Notifications.TrendNotificationService>();
+    builder.Services.AddSingleton<TradingScanner.Domain.Notifications.TelegramNotificationService>();
 
     var alertsPath = Path.Combine(AppContext.BaseDirectory, "Data", "sent-alerts.json");
     builder.Services.AddSingleton(new TradingScanner.Domain.Notifications.AlertDeduplicationService(alertsPath));

@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json.Serialization;
 using TradingScanner.Domain.MarketStructure.Models;
@@ -9,15 +11,32 @@ namespace TradingScanner.Domain.Notifications;
 
 public sealed class TelegramNotificationService
 {
+    private static readonly ConcurrentDictionary<string, SendGate> BotGates = new(StringComparer.Ordinal);
+
     private readonly HttpClient _httpClient;
     private readonly TelegramOptions _options;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
+    private readonly SendGate _gate;
 
     public TelegramNotificationService(
         HttpClient httpClient,
-        TelegramOptions options)
+        TelegramOptions options,
+        Func<TimeSpan, CancellationToken, Task>? delayAsync = null)
     {
-        _httpClient = httpClient;
-        _options = options;
+        _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
+        _options = options ?? throw new ArgumentNullException(nameof(options));
+        _delayAsync = delayAsync ?? ((delay, ct) => Task.Delay(delay, ct));
+        _gate = delayAsync is null
+            ? BotGates.GetOrAdd(options.BotToken, _ => new SendGate())
+            : new SendGate();
+    }
+
+    public async Task SendMessageAsync(
+        string message,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(message);
+        await SendWithRateLimitAndBackoffAsync(message, cancellationToken);
     }
 
     public async Task SendTrendAlertAsync(
@@ -29,32 +48,7 @@ public sealed class TelegramNotificationService
             return;
 
         var message = BuildMessage(trend, dataProviderName);
-
-        var request = new TelegramMessageRequest
-        {
-            ChatId = _options.ChatId,
-            Text = message
-        };
-
-        var url =
-            $"https://api.telegram.org/bot{_options.BotToken}/sendMessage";
-
-        using var response = await _httpClient.PostAsJsonAsync(
-            url,
-            request,
-            cancellationToken);
-
-        response.EnsureSuccessStatusCode();
-
-        var result = await response.Content
-            .ReadFromJsonAsync<TelegramApiResponse>(
-                cancellationToken: cancellationToken);
-
-        if (result?.Ok != true)
-        {
-            throw new InvalidOperationException(
-                "Telegram rejected the notification.");
-        }
+        await SendWithRateLimitAndBackoffAsync(message, cancellationToken);
     }
 
     public async Task SendTrendAlertAsync(
@@ -65,32 +59,141 @@ public sealed class TelegramNotificationService
             return;
 
         var message = BuildRollingSlopeMessage(trend);
+        await SendWithRateLimitAndBackoffAsync(message, cancellationToken);
+    }
 
-        var request = new TelegramMessageRequest
+    private async Task SendWithRateLimitAndBackoffAsync(
+        string message,
+        CancellationToken cancellationToken)
+    {
+        var url = $"https://api.telegram.org/bot{_options.BotToken}/sendMessage";
+        var payload = new TelegramMessageRequest
         {
             ChatId = _options.ChatId,
             Text = message
         };
 
-        var url =
-            $"https://api.telegram.org/bot{_options.BotToken}/sendMessage";
+        var maxRetries = Math.Max(0, _options.MaxRetryAttempts);
+        var minInterval = TimeSpan.FromMilliseconds(Math.Max(0, _options.MinIntervalBetweenMessagesMs));
+        var initialDelayMs = Math.Max(100, _options.InitialRetryDelayMs);
+        var maxDelayMs = Math.Max(initialDelayMs, _options.MaxRetryDelayMs);
 
-        using var response = await _httpClient.PostAsJsonAsync(
-            url,
-            request,
-            cancellationToken);
-
-        response.EnsureSuccessStatusCode();
-
-        var result = await response.Content
-            .ReadFromJsonAsync<TelegramApiResponse>(
-                cancellationToken: cancellationToken);
-
-        if (result?.Ok != true)
+        await _gate.Lock.WaitAsync(cancellationToken);
+        try
         {
-            throw new InvalidOperationException(
-                "Telegram rejected the notification.");
+            for (var attempt = 0; attempt <= maxRetries; attempt++)
+            {
+                var now = DateTimeOffset.UtcNow;
+                if (_gate.NextAllowedSendAt > now)
+                {
+                    await _delayAsync(_gate.NextAllowedSendAt - now, cancellationToken);
+                }
+
+                HttpResponseMessage? response = null;
+                try
+                {
+                    response = await _httpClient.PostAsJsonAsync(url, payload, cancellationToken);
+
+                    if (response.IsSuccessStatusCode)
+                    {
+                        var result = await response.Content
+                            .ReadFromJsonAsync<TelegramApiResponse>(cancellationToken: cancellationToken);
+
+                        if (result?.Ok != true)
+                        {
+                            throw new InvalidOperationException(
+                                $"Telegram rejected the notification: {result?.Description ?? "unknown error"}");
+                        }
+
+                        _gate.NextAllowedSendAt = DateTimeOffset.UtcNow + minInterval;
+                        return;
+                    }
+
+                    var errorBody = await ReadErrorBodyAsync(response, cancellationToken);
+                    var isRateLimited = response.StatusCode == HttpStatusCode.TooManyRequests;
+                    var isTransientServer = (int)response.StatusCode >= 500 ||
+                                            response.StatusCode == HttpStatusCode.RequestTimeout;
+
+                    if ((isRateLimited || isTransientServer) && attempt < maxRetries)
+                    {
+                        var delay = ComputeBackoffDelay(
+                            attempt,
+                            initialDelayMs,
+                            maxDelayMs,
+                            isRateLimited ? ExtractRetryAfter(response, errorBody) : null);
+
+                        _gate.NextAllowedSendAt = DateTimeOffset.UtcNow + delay;
+                        await _delayAsync(delay, cancellationToken);
+                        continue;
+                    }
+
+                    throw new HttpRequestException(
+                        $"Telegram API returned {(int)response.StatusCode} ({response.StatusCode}): {errorBody?.Description ?? "Request failed"}",
+                        null,
+                        response.StatusCode);
+                }
+                catch (HttpRequestException) when (attempt < maxRetries && response is null)
+                {
+                    // Transient network failure before receiving an HTTP response.
+                    var delay = ComputeBackoffDelay(attempt, initialDelayMs, maxDelayMs, retryAfterSeconds: null);
+                    _gate.NextAllowedSendAt = DateTimeOffset.UtcNow + delay;
+                    await _delayAsync(delay, cancellationToken);
+                }
+                finally
+                {
+                    response?.Dispose();
+                }
+            }
         }
+        finally
+        {
+            _gate.Lock.Release();
+        }
+    }
+
+    private static TimeSpan ComputeBackoffDelay(
+        int attempt,
+        int initialDelayMs,
+        int maxDelayMs,
+        int? retryAfterSeconds)
+    {
+        var expMs = initialDelayMs * Math.Pow(2, Math.Min(attempt, 10));
+        var clampedExpMs = Math.Min(maxDelayMs, expMs);
+
+        if (retryAfterSeconds.HasValue && retryAfterSeconds.Value > 0)
+        {
+            // Honor Telegram's retry_after plus a small safety cushion, bounded by maxDelayMs only if retryAfter is smaller.
+            var retryAfterMs = (retryAfterSeconds.Value * 1000.0) + 250.0;
+            return TimeSpan.FromMilliseconds(Math.Max(retryAfterMs, clampedExpMs));
+        }
+
+        return TimeSpan.FromMilliseconds(clampedExpMs);
+    }
+
+    private static async Task<TelegramApiResponse?> ReadErrorBodyAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await response.Content.ReadFromJsonAsync<TelegramApiResponse>(
+                cancellationToken: cancellationToken);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static int? ExtractRetryAfter(HttpResponseMessage response, TelegramApiResponse? body)
+    {
+        if (body?.Parameters?.RetryAfter is > 0)
+            return body.Parameters.RetryAfter;
+
+        if (response.Headers.RetryAfter?.Delta is { TotalSeconds: > 0 } delta)
+            return (int)Math.Ceiling(delta.TotalSeconds);
+
+        return null;
     }
 
     private static string BuildRollingSlopeMessage(RollingSlopeTrendResult trend)
@@ -162,6 +265,12 @@ public sealed class TelegramNotificationService
         """;
     }
 
+    private sealed class SendGate
+    {
+        public SemaphoreSlim Lock { get; } = new(1, 1);
+        public DateTimeOffset NextAllowedSendAt { get; set; } = DateTimeOffset.MinValue;
+    }
+
     private sealed class TelegramMessageRequest
     {
         [JsonPropertyName("chat_id")]
@@ -175,5 +284,17 @@ public sealed class TelegramNotificationService
     {
         [JsonPropertyName("ok")]
         public bool Ok { get; init; }
+
+        [JsonPropertyName("description")]
+        public string? Description { get; init; }
+
+        [JsonPropertyName("parameters")]
+        public TelegramResponseParameters? Parameters { get; init; }
+    }
+
+    private sealed class TelegramResponseParameters
+    {
+        [JsonPropertyName("retry_after")]
+        public int? RetryAfter { get; init; }
     }
 }
