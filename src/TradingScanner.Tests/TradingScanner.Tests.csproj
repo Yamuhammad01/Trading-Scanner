@@ -21,6 +21,7 @@
   <ItemGroup>
     <ProjectReference Include="..\TradingScanner.Domain\TradingScanner.Domain.csproj" />
     <ProjectReference Include="..\TradingScanner.Infrastructure\TradingScanner.Infrastructure.csproj" />
+    <ProjectReference Include="..\TradingScanner.Api\TradingScanner.Api.csproj" />
   </ItemGroup>
 
   <ItemGroup>

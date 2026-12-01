@@ -1,6 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
 
   <ItemGroup>
+    <Compile Remove="Configuration\Class.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Remove="Configuration\rolling-slope-overrides.example.json" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\TradingScanner.Domain\TradingScanner.Domain.csproj" />
     <ProjectReference Include="..\TradingScanner.Infrastructure\TradingScanner.Infrastructure.csproj" />
   </ItemGroup>
@@ -11,6 +19,12 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Update="Configuration\**\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="Configuration\rolling-slope-overrides.example.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>

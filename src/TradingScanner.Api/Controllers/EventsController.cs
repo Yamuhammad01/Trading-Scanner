@@ -9,11 +9,11 @@ namespace TradingScanner.Api.Controllers;
 [Produces("application/json")]
 public sealed class EventsController : ControllerBase
 {
-    private readonly ScannerEventBroadcaster _broadcaster;
+    private readonly ScannerRuntimeTracker _runtimeTracker;
 
-    public EventsController(ScannerEventBroadcaster broadcaster)
+    public EventsController(ScannerRuntimeTracker runtimeTracker)
     {
-        _broadcaster = broadcaster;
+        _runtimeTracker = runtimeTracker;
     }
 
     [HttpGet]
@@ -22,6 +22,7 @@ public sealed class EventsController : ControllerBase
         [FromQuery] int page = 1,
         [FromQuery] int pageSize = 50,
         [FromQuery] string? eventType = null,
+        [FromQuery] string? category = null,
         [FromQuery] string? symbol = null,
         [FromQuery] string? severity = null,
         [FromQuery] DateTimeOffset? startDate = null,
@@ -30,16 +31,18 @@ public sealed class EventsController : ControllerBase
         if (page < 1) page = 1;
         if (pageSize < 1 || pageSize > 100) pageSize = 50;
 
-        // Events are streamed via SignalR and stored in-memory by the broadcaster.
-        // Return an empty paged response; the frontend should use SignalR for real-time events.
+        var allFiltered = _runtimeTracker.GetEvents(eventType, category, symbol, severity, startDate, endDate);
+        var total = allFiltered.Count;
+        var totalPages = total == 0 ? 0 : (int)Math.Ceiling((double)total / pageSize);
+        var items = allFiltered.Skip((page - 1) * pageSize).Take(pageSize).ToList();
+
         return Ok(new
         {
-            Items = Array.Empty<ScannerEventDto>(),
+            Items = items,
             Page = page,
             PageSize = pageSize,
-            Total = 0,
-            TotalPages = 0,
-            Note = "Historical event persistence is not yet implemented. Use SignalR /hubs/scanner for real-time events."
+            Total = total,
+            TotalPages = totalPages
         });
     }
 }

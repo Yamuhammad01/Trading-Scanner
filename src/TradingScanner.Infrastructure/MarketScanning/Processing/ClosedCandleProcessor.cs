@@ -44,6 +44,8 @@ public sealed class ClosedCandleProcessor
 
     public ChannelReader<TrendUpdatedEvent> TrendUpdates => _trendUpdatedChannel.Reader;
 
+    public event Action<TrendUpdatedEvent>? TrendUpdated;
+
     public async Task ProcessAsync(ClosedCandleEvent evt, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(evt);
@@ -146,6 +148,15 @@ public sealed class ClosedCandleProcessor
             Timestamp: now);
 
         _trendUpdatedChannel.Writer.TryWrite(trendEvent);
+
+        try
+        {
+            TrendUpdated?.Invoke(trendEvent);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "TrendUpdated subscriber threw an exception for {Symbol}.", symbol);
+        }
     }
 
     private static MarketMonitoringState CreateInitialMonitoringState(ClosedCandleEvent evt) => new()

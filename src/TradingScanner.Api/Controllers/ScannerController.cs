@@ -18,9 +18,17 @@ public sealed class ScannerController : ControllerBase
 
     [HttpGet("status")]
     [ProducesResponseType(typeof(ScannerStatusDto), 200)]
-    public IActionResult GetStatus()
+    public async Task<IActionResult> GetStatus(CancellationToken cancellationToken)
     {
-        var status = _queryService.GetScannerStatus();
+        var status = await _queryService.GetScannerStatusAsync(cancellationToken);
         return Ok(status);
+    }
+
+    [HttpGet("settings")]
+    [ProducesResponseType(typeof(ScannerSettingsDto), 200)]
+    public IActionResult GetSettings()
+    {
+        var settings = _queryService.GetScannerSettings();
+        return Ok(settings);
     }
 }

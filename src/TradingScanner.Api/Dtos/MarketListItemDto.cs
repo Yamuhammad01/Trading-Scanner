@@ -16,4 +16,10 @@ public sealed record MarketListItemDto
     public decimal? CurrentPrice { get; init; }
     public int? Rank { get; init; }
     public decimal? QuoteVolume24h { get; init; }
+    public decimal? UpperSlope { get; init; }
+    public decimal? LowerSlope { get; init; }
+    public decimal? Atr { get; init; }
+    public string? BoundaryStatus { get; init; }
+    public int BoundaryRetestCount { get; init; }
+    public string? LastError { get; init; }
 }

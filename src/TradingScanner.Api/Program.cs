@@ -61,25 +61,30 @@ if (!string.IsNullOrWhiteSpace(botToken) && !string.IsNullOrWhiteSpace(chatId))
 // Register autonomous multi-market scanning infrastructure & hosted service
 builder.Services.AddMarketScanning(builder.Configuration);
 
-// Register application services
+// Register API application services
+builder.Services.AddSingleton<ScannerRuntimeTracker>();
 builder.Services.AddScoped<MarketDataQueryService>();
 
-// Register ScannerEventBroadcaster as a background service
-builder.Services.AddHostedService<ScannerEventBroadcaster>();
+// Register ScannerEventBroadcaster as both singleton and hosted service
+builder.Services.AddSingleton<ScannerEventBroadcaster>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ScannerEventBroadcaster>());
 
 // Add ASP.NET Core controllers and SignalR
 builder.Services.AddControllers();
 builder.Services.AddSignalR();
 
 // Add CORS for frontend dashboard
+var allowedOriginsRaw = builder.Configuration["CORS:AllowedOrigins"]
+    ?? "http://localhost:5173,http://localhost:4173,http://localhost:3000,http://localhost:3001";
+var allowedOrigins = allowedOriginsRaw
+    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("DashboardCors", policy =>
     {
         policy
-            .WithOrigins(
-                builder.Configuration["CORS:AllowedOrigins"] ?? "http://localhost:3000",
-                "http://localhost:3001")
+            .WithOrigins(allowedOrigins)
             .AllowAnyHeader()
             .AllowAnyMethod()
             .AllowCredentials();
@@ -114,23 +119,20 @@ app.UseCors("DashboardCors");
 app.MapControllers();
 app.MapHub<ScannerHub>("/hubs/scanner");
 
-app.MapGet("/health", () => Results.Ok(new { status = "healthy", timestamp = DateTimeOffset.UtcNow }));
-
-// Connect ClosedCandleProcessor.TrendUpdates to ScannerEventBroadcaster for SignalR broadcasting
-var scopeFactory = app.Services.GetRequiredService<IServiceScopeFactory>();
-using (var scope = scopeFactory.CreateScope())
-{
-    var processor = scope.ServiceProvider.GetRequiredService<ClosedCandleProcessor>();
-    var broadcaster = scope.ServiceProvider.GetRequiredService<ScannerEventBroadcaster>();
-
-    _ = Task.Run(async () =>
+app.MapGet("/health", (ScannerRuntimeTracker tracker) =>
+    Results.Ok(new
     {
-        await foreach (var evt in processor.TrendUpdates.ReadAllAsync())
-        {
-            await broadcaster.Writer.WriteAsync(evt);
-        }
-    }, CancellationToken.None);
-}
+        status = "healthy",
+        scannerState = "Running",
+        startTime = tracker.StartTime,
+        uptime = tracker.Uptime,
+        timestamp = DateTimeOffset.UtcNow
+    }));
+
+// Subscribe to ClosedCandleProcessor.TrendUpdated without competing with TrendNotificationService on the ChannelReader
+var processor = app.Services.GetRequiredService<ClosedCandleProcessor>();
+var broadcaster = app.Services.GetRequiredService<ScannerEventBroadcaster>();
+processor.TrendUpdated += evt => broadcaster.Writer.TryWrite(evt);
 
 var logger = app.Services.GetRequiredService<ILogger<Program>>();
 logger.LogInformation("=================================================");
@@ -139,3 +141,5 @@ logger.LogInformation("=================================================");
 logger.LogInformation("Host environment initialized. Starting background workers and API...");
 
 await app.RunAsync();
+
+public partial class Program;

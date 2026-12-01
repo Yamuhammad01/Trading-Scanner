@@ -26,6 +26,8 @@ public sealed record MarketDetailDto
     public int ConfirmedRetestCount { get; init; }
     public decimal? UpperSlope { get; init; }
     public decimal? LowerSlope { get; init; }
+    public decimal? UpperNormalizedSlope { get; init; }
+    public decimal? LowerNormalizedSlope { get; init; }
     public decimal? UpperBoundaryPrice { get; init; }
     public decimal? LowerBoundaryPrice { get; init; }
     public decimal? Atr { get; init; }
@@ -33,6 +35,14 @@ public sealed record MarketDetailDto
     public int BoundaryRetestCount { get; init; }
     public bool UpperBoundaryBroken { get; init; }
     public bool LowerBoundaryBroken { get; init; }
+    public bool IsChannelValid { get; init; }
+    public bool IsInRetestInteraction { get; init; }
+    public string? BoundaryStatus { get; init; }
+    public decimal? TouchToleranceAtr { get; init; }
+    public decimal? UpperBreakoutThresholdAtr { get; init; }
+    public decimal? MinimumSlopeAtrPerCandle { get; init; }
+    public int? LookbackCandles { get; init; }
+    public int? AtrPeriod { get; init; }
     public string? LastError { get; init; }
     public int ConsecutiveErrors { get; init; }
     public DateTimeOffset? LastEvaluatedCandle { get; init; }

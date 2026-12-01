@@ -18,9 +18,9 @@ public sealed class DashboardController : ControllerBase
 
     [HttpGet("overview")]
     [ProducesResponseType(typeof(MarketOverviewDto), 200)]
-    public IActionResult GetOverview()
+    public async Task<IActionResult> GetOverview(CancellationToken cancellationToken)
     {
-        var overview = _queryService.GetDashboardOverview();
+        var overview = await _queryService.GetDashboardOverviewAsync(cancellationToken);
         return Ok(overview);
     }
 }
